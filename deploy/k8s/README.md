@@ -61,11 +61,32 @@ kubectl apply -f deploy/k8s/service.yaml
 kubectl apply -f deploy/k8s/dashboard-deployment.yaml
 ```
 
-The default collector manifest exports to Tempo only, so it is safe to place in
-front of the current proxy before the Langfuse upgrade. After Langfuse is on
-v3.22+ and a real `LANGFUSE_OTLP_AUTH_HEADER` secret exists, apply
-`deploy/k8s/monitoring/otel-collector-langfuse-fanout.yaml` and restart the
-collector to mirror traces to Langfuse.
+### Optional Langfuse fanout
+
+**Leave fanout unapplied by default.** The normal deployment uses
+`monitoring/otel-collector.yaml` for Tempo. The optional
+`monitoring/otel-collector-langfuse-fanout.yaml` replaces the entire ConfigMap
+under the same name. Keep its processors and trace pipeline order in sync
+with the base manifest. A subsequent base deployment restores Tempo-only export.
+
+From the repository root, run `python3 -m pytest -q tests/test_native_collector_mapping.py`
+with Docker host networking available. The pinned Collector validates both
+configs and sends synthetic spans to loopback capture paths with dummy auth.
+This checks Collector output only. Operational acceptance remains separate.
+
+1. Before any activation, obtain operator approval and confirm Langfuse v3.22+
+   and a provisioned `LANGFUSE_OTLP_AUTH_HEADER` in the monitoring namespace.
+2. On an approved rollout, confirm the Collector restarted with the intended
+   ConfigMap and both exporters are healthy. Verify the same synthetic trace
+   ID at Tempo and Langfuse without using real user data.
+3. At both destinations, check that account PII is absent from all test spans
+   and OpenClaw content, tool payloads and raw session IDs/keys are absent from
+   OpenClaw spans. Check provider, model, cache-inclusive input, output, cache
+   counts and safe session correlation on native model calls. Existing targets
+   must survive. Usage spans and same-name calls from other services must gain
+   no native fields.
+4. Record the trace ID and both results. If either check fails, restore the
+   base ConfigMap, restart the Collector and verify Tempo-only delivery.
 
 ### Dashboard nginx credentials
 
