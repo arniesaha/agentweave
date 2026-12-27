@@ -4,11 +4,12 @@ import base64
 import gzip
 import importlib.util
 import json
+import queue
 import socket
-import threading
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,11 +18,13 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "deploy/k8s/monitoring/otel-collector.yaml"
+FANOUT = MANIFEST.with_name("otel-collector-langfuse-fanout.yaml")
+both_configs = pytest.mark.parametrize("manifest", [MANIFEST, FANOUT], ids=["base", "fanout"])
 FIXTURE = ROOT / "tests/fixtures/openclaw-native-model-call-usage.json"
 COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.126.0"
+TEST_AUTH = "synthetic-loopback-only"
 PROBE = ROOT / "scripts/verify-native-collector-mapping.py"
 
 
@@ -267,9 +270,9 @@ def test_fetch_trace_never_exceeds_its_deadline(monkeypatch):
     assert sleeps == [0.25]
 
 
-def collector_config() -> str:
+def collector_config(manifest: Path = MANIFEST) -> str:
     """Extract the ConfigMap literal without parsing a different YAML shape."""
-    lines = MANIFEST.read_text().splitlines(keepends=True)
+    lines = manifest.read_text().splitlines(keepends=True)
     start = lines.index("  collector.yaml: |\n") + 1
     body: list[str] = []
     for line in lines[start:]:
@@ -279,17 +282,38 @@ def collector_config() -> str:
     return textwrap.dedent("".join(body))
 
 
-def local_collector_config(receiver_port: int, grpc_port: int, capture_port: int) -> str:
-    """Retarget every temporary receiver/exporter endpoint to loopback."""
-    config = collector_config()
-    config = config.replace("endpoint: 0.0.0.0:4318", f"endpoint: 127.0.0.1:{receiver_port}", 1)
-    config = config.replace("endpoint: 0.0.0.0:4317", f"endpoint: 127.0.0.1:{grpc_port}", 1)
-    config = config.replace(
-        "endpoint: http://tempo.monitoring.svc.cluster.local:4318",
-        f"endpoint: http://127.0.0.1:{capture_port}\n    encoding: json",
-        1,
-    )
-    return config.replace("exporters: [otlphttp/tempo, debug]", "exporters: [otlphttp/tempo]", 1)
+def test_fanout_keeps_base_processors_and_pipeline_order():
+    # Both ConfigMaps must remain independently applicable. Catch drift even
+    # in guards and deletion rules outside the synthetic fixture.
+    def processing(config):
+        definitions = config.split("\nprocessors:\n")[1].split("\nexporters:\n")[0]
+        order = [line.strip() for line in config.splitlines() if line.strip().startswith("processors: [")]
+        return definitions, order
+
+    assert f"image: {COLLECTOR_IMAGE}" in MANIFEST.read_text()
+    assert processing(collector_config(FANOUT)) == processing(collector_config())
+
+
+def local_collector_config(manifest: Path, receiver_port: int, grpc_port: int, capture_port: int) -> str:
+    """Keep the real pipelines, with distinct loopback OTLP/JSON capture paths."""
+    endpoints = {
+        "0.0.0.0:4318": f"127.0.0.1:{receiver_port}",
+        "0.0.0.0:4317": f"127.0.0.1:{grpc_port}",
+        "http://tempo.monitoring.svc.cluster.local:4318": f"http://127.0.0.1:{capture_port}",
+    }
+    if manifest == FANOUT:
+        endpoints["http://langfuse-v3-web.apps.svc.cluster.local:3000/api/public/otel"] = (
+            f"http://127.0.0.1:{capture_port}/api/public/otel"
+        )
+    config = collector_config(manifest)
+    # Fail before launching a host-network container if any endpoint changed.
+    configured = [line.strip() for line in config.splitlines() if "endpoint:" in line]
+    assert configured == [f"endpoint: {original}" for original in endpoints]
+    for original, local in endpoints.items():
+        encoding = "\n    encoding: json" if original.startswith("http://") else ""
+        config = config.replace(f"endpoint: {original}", f"endpoint: {local}{encoding}")
+    assert ".svc.cluster.local" not in config
+    return config
 
 
 def loopback_port() -> int:
@@ -298,9 +322,11 @@ def loopback_port() -> int:
         return reservation.getsockname()[1]
 
 
-def test_local_collector_config_has_only_loopback_receivers():
-    config = local_collector_config(receiver_port=43180, grpc_port=43181, capture_port=43182)
+@both_configs
+def test_local_collector_config_has_only_loopback_receivers(manifest):
+    config = local_collector_config(manifest, receiver_port=43180, grpc_port=43181, capture_port=43182)
 
+    assert "endpoint: http://127.0.0.1:43182" in config
     assert "endpoint: 127.0.0.1:43180" in config
     assert "endpoint: 127.0.0.1:43181" in config
     assert "endpoint: 0.0.0.0:4318" not in config
@@ -418,10 +444,11 @@ def test_manifest_strips_raw_openclaw_session_ids_before_native_mapping():
         assert strip_lines[key_index + 1].strip() == "action: delete"
 
 
-def test_pinned_collector_accepts_extracted_configuration():
+@both_configs
+def test_pinned_collector_accepts_extracted_configuration(manifest):
     with tempfile.TemporaryDirectory() as tempdir:
         config_path = Path(tempdir) / "collector.yaml"
-        config_path.write_text(collector_config())
+        config_path.write_text(collector_config(manifest))
         Path(tempdir).chmod(0o755)
         config_path.chmod(0o644)
         subprocess.run(
@@ -429,6 +456,10 @@ def test_pinned_collector_accepts_extracted_configuration():
                 "docker",
                 "run",
                 "--rm",
+                "--network",
+                "none",
+                "-e",
+                f"LANGFUSE_OTLP_AUTH_HEADER={TEST_AUTH}",
                 "-v",
                 f"{tempdir}:/conf:ro",
                 COLLECTOR_IMAGE,
@@ -436,6 +467,7 @@ def test_pinned_collector_accepts_extracted_configuration():
                 "--config=/conf/collector.yaml",
             ],
             check=True,
+            timeout=30,
             capture_output=True,
             text=True,
         )
@@ -454,11 +486,96 @@ def _tempo_shape(otlp_payload: dict) -> dict:
     }
 
 
-def test_pinned_collector_executes_native_mapping_locally_without_production_endpoints():
-    """A real 0.126.0 collector must transform the complete safe fixture."""
+PII = {"user.email", "user.id", "user.account_uuid", "user.account_id", "organization.id"}
+NATIVE_PRIVATE = {
+    "openclaw.content.input_messages",
+    "openclaw.content.unanticipated_field",
+    "gen_ai.input.messages",
+    "gen_ai.output.messages",
+    "gen_ai.tool.definitions",
+    "gen_ai.tool.call.arguments",
+    "gen_ai.tool.call.result",
+    "input.value",
+    "output.value",
+    "openclaw.session_id",
+    "openclaw.sessionId",
+    "openclaw.session_key",
+    "openclaw.sessionKey",
+}
+EXISTING_TARGETS = {
+    "prov.harness": "original-harness",
+    "prov.source": "original-source",
+    "prov.llm.provider": "original-provider",
+    "prov.llm.model": "original-model",
+    "prov.session.id": "original-correlation",
+    "prov.llm.prompt_tokens": 1,
+    "prov.llm.completion_tokens": 2,
+    "tokens.cache_read": 3,
+    "tokens.cache_write": 4,
+}
+MALFORMED_SOURCES = {
+    "openclaw.provider": 7,
+    "gen_ai.request.model": 8,
+    "openclaw.model": "fallback-only-when-absent",
+    "openclaw.session.correlation_id": 9,
+    "gen_ai.usage.input_tokens": "10",
+    "gen_ai.usage.output_tokens": "11",
+    "gen_ai.usage.cache_read.input_tokens": "12",
+    "gen_ai.usage.cache_creation.input_tokens": "13",
+}
+
+
+def local_privacy_payload(probe, trace_id):
+    """Augment the mapping cases locally, never in the live probe."""
+    now = time.time_ns()
+    payload = probe.build_payload(trace_id, now)
+    native_calls = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    cached = probe._attributes(native_calls[0])
+    assert cached[probe.PROBE_CASE] == "cached"
+    for case, attributes in (
+        ("preserve", {**cached, **EXISTING_TARGETS}),
+        ("malformed", MALFORMED_SOURCES),
+    ):
+        native_calls.append(probe._span("openclaw.model.call", trace_id, now, {**attributes, probe.PROBE_CASE: case}))
+    for batch in payload["resourceSpans"]:
+        native = probe._attributes(batch["resource"])["service.name"] == "openclaw"
+        keys = PII | NATIVE_PRIVATE if native else PII
+        for scope in batch["scopeSpans"]:
+            for span in scope["spans"]:
+                missing = keys - probe._attributes(span).keys()
+                span["attributes"].extend(probe.attribute(key, "synthetic-private") for key in sorted(missing))
+    return payload
+
+
+def assert_private_mapping(probe, trace_id, path, export):
+    trace = _tempo_shape(export)
+    spans = probe._trace_spans(trace)
+    for case, (service, _, attributes) in spans.items():
+        private = PII | NATIVE_PRIVATE if service == "openclaw" else PII
+        leaked = private.intersection(attributes)
+        assert not leaked, (path, case, leaked)
+    assert "synthetic-private" not in json.dumps(export), path
+    # Includes existing model/session targets, an OpenClaw usage span
+    # and a same-name call from another service retaining its content.
+    probe.assert_mapped_trace(trace, trace_id)
+    assert EXISTING_TARGETS.items() <= spans["preserve"][2].items(), path
+    assert spans["malformed"][2] == {
+        **MALFORMED_SOURCES,
+        probe.PROBE_CASE: "malformed",
+        "prov.harness": "openclaw",
+        "prov.source": "native",
+    }, path
+
+
+@both_configs
+def test_pinned_collector_executes_native_mapping_locally_without_production_endpoints(manifest):
+    """Exercise every configured OTLP exporter with the same privacy controls."""
     probe = mapping_probe()
-    received: list[dict] = []
-    received_event = threading.Event()
+    trace_id = "d" * 32
+    expected = {"/v1/traces": None}
+    if manifest == FANOUT:
+        expected["/api/public/otel/v1/traces"] = TEST_AUTH
+    received = queue.Queue()
 
     class CaptureHandler(BaseHTTPRequestHandler):
         def do_POST(self):  # noqa: N802 - HTTP handler API
@@ -466,8 +583,7 @@ def test_pinned_collector_executes_native_mapping_locally_without_production_end
             body = self.rfile.read(length)
             if self.headers.get("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
-            received.append(json.loads(body))
-            received_event.set()
+            received.put((self.path, self.headers.get("Authorization"), json.loads(body)))
             self.send_response(200)
             self.end_headers()
 
@@ -480,9 +596,9 @@ def test_pinned_collector_executes_native_mapping_locally_without_production_end
     receiver_port = loopback_port()
     grpc_port = loopback_port()
     capture_port = capture_server.server_address[1]
-    config = local_collector_config(receiver_port, grpc_port, capture_port)
     collector = None
     try:
+        config = local_collector_config(manifest, receiver_port, grpc_port, capture_port)
         with tempfile.TemporaryDirectory() as tempdir:
             config_path = Path(tempdir) / "collector.yaml"
             config_path.write_text(config)
@@ -495,6 +611,10 @@ def test_pinned_collector_executes_native_mapping_locally_without_production_end
                     "--rm",
                     "--network",
                     "host",
+                    "-e",
+                    f"LANGFUSE_OTLP_AUTH_HEADER={TEST_AUTH}",
+                    "-e",
+                    "NO_PROXY=127.0.0.1",
                     "-v",
                     f"{tempdir}:/conf:ro",
                     COLLECTOR_IMAGE,
@@ -504,17 +624,18 @@ def test_pinned_collector_executes_native_mapping_locally_without_production_end
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            payload = json.dumps(probe.build_payload("d" * 32, time.time_ns())).encode()
+            payload = json.dumps(local_privacy_payload(probe, trace_id)).encode()
             request = urllib.request.Request(
                 f"http://127.0.0.1:{receiver_port}/v1/traces",
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             deadline = time.monotonic() + 20
             while True:
                 try:
-                    with urllib.request.urlopen(request, timeout=2):
+                    with opener.open(request, timeout=2):
                         pass
                     break
                 except urllib.error.URLError:
@@ -524,12 +645,18 @@ def test_pinned_collector_executes_native_mapping_locally_without_production_end
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.2)
-            assert received_event.wait(15), "local collector did not export the synthetic fixture"
-        captured_trace = _tempo_shape(received[0])
-        try:
-            probe.assert_mapped_trace(captured_trace, "d" * 32)
-        except AssertionError as exc:
-            raise AssertionError(f"{exc}; captured fixture: {json.dumps(captured_trace)}") from exc
+            captured = {}
+            for _ in expected:
+                try:
+                    path, auth, export = received.get(timeout=10)
+                except queue.Empty:
+                    pytest.fail(f"missing exports: {expected.keys() - captured.keys()}")
+                assert auth == expected[path]
+                captured[path] = export
+
+        assert captured.keys() == expected.keys()
+        for path, export in captured.items():
+            assert_private_mapping(probe, trace_id, path, export)
     finally:
         if collector:
             collector.terminate()

@@ -1,3 +1,6 @@
+# Optional replacement ConfigMap. Leave unapplied without explicit approval.
+# Keep processors and their order in sync with otel-collector.yaml. Both sinks
+# receive the same sanitized spans. See deploy/k8s/README.md for acceptance.
 # Apply this file only after Langfuse is upgraded to v3.22+ and a real
 # LANGFUSE_OTLP_AUTH_HEADER secret exists in the monitoring namespace.
 #
@@ -30,6 +33,75 @@ data:
         limit_mib: 384
         spike_limit_mib: 128
 
+      # Claude Code's native OTel spans carry account PII by default —
+      # user.email, user.id, user.account_uuid, user.account_id and
+      # organization.id appear on claude_code.interaction with no content
+      # flags enabled. Enabling native tracing is not optional for us: it is
+      # the only way Claude Code emits the traceparent that lets proxy spans
+      # join the interaction trace (#245). So the PII is stripped here, at the
+      # ingest boundary, before anything reaches Tempo.
+      attributes/strip_pii:
+        actions:
+          - key: user.email
+            action: delete
+          - key: user.id
+            action: delete
+          - key: user.account_uuid
+            action: delete
+          - key: user.account_id
+            action: delete
+          - key: organization.id
+            action: delete
+
+      # Defense in depth for OpenClaw native spans. Source capture is disabled
+      # on the gateway, but a future config regression must not send model
+      # input/output or tool content to Tempo. Other services are unaffected.
+      attributes/strip_openclaw_content:
+        include:
+          match_type: strict
+          services: [openclaw]
+        actions:
+          - pattern: '^openclaw\.content\..*'
+            action: delete
+          - key: gen_ai.input.messages
+            action: delete
+          - key: gen_ai.output.messages
+            action: delete
+          - key: gen_ai.tool.definitions
+            action: delete
+          - key: gen_ai.tool.call.arguments
+            action: delete
+          - key: gen_ai.tool.call.result
+            action: delete
+          - key: input.value
+            action: delete
+          - key: output.value
+            action: delete
+          - key: openclaw.session_id
+            action: delete
+          - key: openclaw.sessionId
+            action: delete
+          - key: openclaw.session_key
+            action: delete
+          - key: openclaw.sessionKey
+            action: delete
+
+      transform/openclaw_native:
+        error_mode: ignore
+        trace_statements:
+          - context: span
+            statements:
+              - set(span.attributes["prov.harness"], "openclaw") where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["prov.harness"] == nil
+              - set(span.attributes["prov.source"], "native") where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["prov.source"] == nil
+              - set(span.attributes["prov.llm.provider"], span.attributes["openclaw.provider"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["openclaw.provider"] != nil and IsString(span.attributes["openclaw.provider"]) and span.attributes["prov.llm.provider"] == nil
+              - set(span.attributes["prov.llm.model"], span.attributes["gen_ai.request.model"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.request.model"] != nil and IsString(span.attributes["gen_ai.request.model"]) and span.attributes["prov.llm.model"] == nil
+              - set(span.attributes["prov.llm.model"], span.attributes["openclaw.model"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.request.model"] == nil and span.attributes["openclaw.model"] != nil and IsString(span.attributes["openclaw.model"]) and span.attributes["prov.llm.model"] == nil
+              - set(span.attributes["prov.session.id"], span.attributes["openclaw.session.correlation_id"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["openclaw.session.correlation_id"] != nil and IsString(span.attributes["openclaw.session.correlation_id"]) and span.attributes["prov.session.id"] == nil
+              - set(span.attributes["prov.llm.prompt_tokens"], span.attributes["gen_ai.usage.input_tokens"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.usage.input_tokens"] != nil and IsInt(span.attributes["gen_ai.usage.input_tokens"]) and span.attributes["prov.llm.prompt_tokens"] == nil
+              - set(span.attributes["prov.llm.completion_tokens"], span.attributes["gen_ai.usage.output_tokens"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.usage.output_tokens"] != nil and IsInt(span.attributes["gen_ai.usage.output_tokens"]) and span.attributes["prov.llm.completion_tokens"] == nil
+              - set(span.attributes["tokens.cache_read"], span.attributes["gen_ai.usage.cache_read.input_tokens"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.usage.cache_read.input_tokens"] != nil and IsInt(span.attributes["gen_ai.usage.cache_read.input_tokens"]) and span.attributes["tokens.cache_read"] == nil
+              - set(span.attributes["tokens.cache_write"], span.attributes["gen_ai.usage.cache_creation.input_tokens"]) where resource.attributes["service.name"] == "openclaw" and span.name == "openclaw.model.call" and span.attributes["gen_ai.usage.cache_creation.input_tokens"] != nil and IsInt(span.attributes["gen_ai.usage.cache_creation.input_tokens"]) and span.attributes["tokens.cache_write"] == nil
+
     exporters:
       otlphttp/tempo:
         endpoint: http://tempo.monitoring.svc.cluster.local:4318
@@ -48,5 +120,5 @@ data:
       pipelines:
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, batch]
+          processors: [memory_limiter, attributes/strip_pii, attributes/strip_openclaw_content, transform/openclaw_native, batch]
           exporters: [otlphttp/tempo, otlphttp/langfuse, debug]
